@@ -1,0 +1,17 @@
+# Se usa cuando Apache permite .htaccess (AllowOverride All). El vhost de deploy/apache ya trae estas reglas.
+Require all granted
+Options -Indexes
+DirectoryIndex index.php
+
+# Archivos ocultos (.user.ini, etc.)
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+
+# Límites de PHP con mod_php (con PHP-FPM se usan .user.ini o el pool de deploy/php-fpm)
+<IfModule mod_php.c>
+    php_value upload_max_filesize 10M
+    php_value post_max_size 12M
+    php_value memory_limit 512M
+    php_value max_execution_time 300
+</IfModule>

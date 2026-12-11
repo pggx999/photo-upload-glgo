@@ -1,0 +1,9 @@
+# Solo aplica si el DocumentRoot apunta a la raíz del repo (lo recomendado es apuntarlo a public/).
+# Deja expuesto únicamente public/: data/, config.php, deploy/ y el resto quedan inaccesibles.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(?!public/)(.*)$ public/$1 [L]
+</IfModule>
+<IfModule !mod_rewrite.c>
+    Require all denied
+</IfModule>

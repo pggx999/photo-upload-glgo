@@ -3,7 +3,7 @@
 Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar fotos y videos** con un link privado, sin cuentas ni contraseñas.
 
 - Link de acceso: `https://fotos.tudominio.cl/?k=TOKEN`. Sin el token la respuesta es 404.
-- Subida por bloques con reintentos y reanudación, así que no hace falta subir `upload_max_filesize` y los videos grandes pasan por proxies y WAF.
+- Subida por bloques con reintentos y reanudación, así que los videos grandes pasan por proxies y WAF sin subir límites.
 - La galería se actualiza sola cada 10 s, la más nueva primero.
 - Visor de fotos y reproductor de video con soporte de `Range`, lo que permite adelantar y es necesario para que el video funcione en iPhone.
 - "Descargar todo" genera el ZIP al vuelo (sin archivo temporal, ZIP64 para más de 4 GB).
@@ -11,80 +11,71 @@ Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar 
 
 Formatos aceptados: JPG, PNG, GIF, WebP, MP4, MOV, WebM, M4V y 3GP (se valida el contenido real con `finfo`).
 
+## Estructura
+
+| Archivo | Uso |
+|---|---|
+| `public/index.php` | La aplicación completa (DocumentRoot = `public/`) |
+| `deploy/apache/fotos.conf` | Virtual host para Apache event + PHP-FPM, detrás de HAProxy |
+| `deploy/php-fpm/fotos.conf` | Pool FPM dedicado (`ondemand`, límites de subida) |
+| `public/.htaccess`, `.htaccess`, `data/.htaccess` | Mismas protecciones para cuando Apache usa `AllowOverride All` o el DocumentRoot apunta a la raíz del repo |
+| `public/.user.ini` | Límites de PHP para PHP-FPM sin pool dedicado |
+| `config.example.php` | Alternativa a `SetEnv` para la configuración |
+
 ## Requisitos
 
-- Apache con PHP ≥ 8.0 y las extensiones `gd` y `fileinfo`
+- Apache 2.4 con `proxy_fcgi` y `remoteip`, y PHP ≥ 8.0 (FPM) con `gd` y `fileinfo`
 - Opcionales: `exif` (corrige la orientación de las miniaturas de celular) y `ffmpeg` (miniaturas de video en el servidor; si no está, el navegador genera la miniatura al subir)
 
-```bash
-apt install php8.3-gd ffmpeg        # ajusta la versión de PHP
-```
+## Instalación (Debian 12, PHP 8.2)
 
-## Instalación
+Si usas otra versión de PHP, cambia `8.2` en los comandos y en los dos archivos de `deploy/`.
 
 ```bash
+# 1. Código y carpeta de datos
 cd /var/www
 git clone https://github.com/pggx999/photo-upload-glgo.git
-cd photo-upload-glgo
-mkdir -p data && chown www-data:www-data data && chmod 750 data
-openssl rand -hex 16                # -> token para FOTOS_KEY
+chown www-data:www-data photo-upload-glgo/data
+apt install php8.2-fpm php8.2-gd ffmpeg
+
+# 2. Pool PHP-FPM dedicado
+cp photo-upload-glgo/deploy/php-fpm/fotos.conf /etc/php/8.2/fpm/pool.d/fotos.conf
+
+# 3. Virtual host con el token generado
+cp photo-upload-glgo/deploy/apache/fotos.conf /etc/apache2/sites-available/fotos.conf
+chmod 640 /etc/apache2/sites-available/fotos.conf
+TOKEN=$(openssl rand -hex 16)
+sed -i "s/PEGA_AQUI_EL_TOKEN/$TOKEN/" /etc/apache2/sites-available/fotos.conf
+nano /etc/apache2/sites-available/fotos.conf     # ServerName e IP del pfSense/WAF (RemoteIPInternalProxy)
+
+# 4. Activar
+a2enmod proxy_fcgi remoteip
+a2ensite fotos
+php-fpm8.2 -t && apachectl configtest && systemctl reload php8.2-fpm apache2
+echo "https://fotos.tudominio.cl/?k=$TOKEN"
 ```
 
-El DocumentRoot es `public/`, así que `data/` y `config.php` quedan fuera del alcance web.
+En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS lo termina HAProxy.
 
-## Virtual host (Apache)
+## Qué incluye el vhost
 
-`/etc/apache2/sites-available/fotos.conf`:
+- Solo `public/` queda expuesto; `data/` y `config.php` están fuera del DocumentRoot. Los archivos ocultos devuelven 403.
+- El token y el título se pasan con `SetEnv`, así que no quedan en el repo.
+- `SetEnv ap_trust_cgilike_cl 1`: desde Apache 2.4.59 (y en Debian 12 parchado por CVE-2024-24795), Apache descarta el `Content-Length` que envía PHP-FPM. Con esto se conserva, para que el navegador muestre tamaño y progreso al descargar videos y el ZIP.
+- `RemoteIPHeader X-Forwarded-For` para registrar la IP real del cliente.
+- Un log que no incluye la query string, para que el token no quede registrado.
+- `LimitRequestBody` de 16 MB (los bloques de subida pesan ≤ 8 MB) y `ProxyTimeout 300`.
 
-```apache
-<VirtualHost *:80>
-    ServerName fotos.tudominio.cl
-    DocumentRoot /var/www/photo-upload-glgo/public
+## WAF / proxies
 
-    SetEnv FOTOS_KEY   "PEGA_AQUI_EL_TOKEN"
-    SetEnv FOTOS_TITLE "Fotos de la familia"
-    # SetEnv FOTOS_DATA   /srv/fotos-data      # otra ubicación para los datos
-    # SetEnv FOTOS_MAX_MB 4096                 # máximo por archivo
-
-    <Directory /var/www/photo-upload-glgo/public>
-        Options -Indexes
-        AllowOverride None
-        Require all granted
-        DirectoryIndex index.php
-    </Directory>
-
-    # Con PHP-FPM (multiversión):
-    # <FilesMatch \.php$>
-    #     SetHandler "proxy:unix:/run/php/php8.3-fpm.sock|fcgi://localhost"
-    # </FilesMatch>
-
-    # Log sin query string para que el token no quede registrado
-    LogFormat "%{X-Forwarded-For}i %l %u %t \"%m %U %H\" %>s %b" fotos
-    CustomLog ${APACHE_LOG_DIR}/fotos_access.log fotos
-    ErrorLog  ${APACHE_LOG_DIR}/fotos_error.log
-</VirtualHost>
-```
-
-```bash
-a2ensite fotos && apachectl configtest && systemctl reload apache2
-```
-
-`SetEnv` llega a PHP tanto con mod_php como con PHP-FPM. Si prefieres no ponerlo en el vhost, copia `config.example.php` como `config.php` en la raíz del repo.
-
-## Ajustes opcionales
-
-- **Subida más rápida:** el bloque se ajusta a los límites de PHP (con los valores por defecto queda en 2 MB; el máximo es 8 MB). Para usar bloques de 8 MB, en el pool de FPM o en `public/.user.ini`:
-  ```ini
-  upload_max_filesize = 10M
-  post_max_size = 12M
-  ```
-- **HAProxy / WAF:** cada petición pesa como máximo un bloque más unos KB. Con ModSecurity, `SecRequestBodyLimit` tiene que ser mayor que el bloque.
+Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido) más unos KB. Si pasa por Nginx + ModSecurity, usa `client_max_body_size 16m` (el valor por defecto es 1 MB) y deja `SecRequestBodyLimit` por encima de 16 MB.
 
 ## Administración
 
 - **Borrar un archivo:** elimina `data/orig/NOMBRE`, `data/thumb/NOMBRE.jpg` y su línea en `data/index.jsonl`.
 - **Respaldo:** basta con la carpeta `data/`.
-- **Cambiar el link:** cambia `FOTOS_KEY` y recarga Apache. El link anterior deja de funcionar.
+- **Cambiar el link:** cambia `FOTOS_KEY` en el vhost y recarga Apache. El link anterior deja de funcionar.
+- **Actualizar:** `git -C /var/www/photo-upload-glgo pull`. Los datos no se tocan.
 - Las subidas incompletas (`data/tmp/*.part`) se limpian solas después de 24 h.
 
 ## Notas

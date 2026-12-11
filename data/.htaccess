@@ -1,0 +1,2 @@
+# Fotos, videos e índice: nunca accesibles directo por web (solo a través de index.php con el token).
+Require all denied
