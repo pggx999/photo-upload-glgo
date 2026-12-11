@@ -2,7 +2,9 @@
 /**
  * photo-upload-glgo — galería familiar de fotos y videos en un solo archivo.
  * Sin cuentas: se entra con https://dominio/?k=TOKEN (el link es la llave).
- * Con el token de administrador (?k=TOKEN_ADMIN) además se puede borrar.
+ * Modo privado (por defecto): cada visitante, identificado por una cookie, ve solo lo que subió él.
+ * Con el token de administrador (?k=TOKEN_ADMIN) se ve todo, se puede borrar y se activa
+ * "Compartir con todos" para que cualquier visitante vea todas las fotos.
  *
  * Configuración (variables de entorno, p. ej. SetEnv en el vhost de Apache,
  * o ../config.php que retorne un array con las mismas claves):
@@ -26,7 +28,9 @@ define('TITLE',     $env('FOTOS_TITLE', 'Fotos de la familia'));
 define('DATA_DIR',  rtrim($env('FOTOS_DATA', dirname(__DIR__) . '/data'), '/'));
 define('MAX_BYTES', max(1, (int)$env('FOTOS_MAX_MB', '4096')) * 1048576);
 define('INDEX',     DATA_DIR . '/index.jsonl');
+define('SETTINGS',  DATA_DIR . '/settings.json');
 define('TMP',       DATA_DIR . '/tmp');
+const COOKIE = 'fotos_uid';
 const THUMB_SIZE = 480;
 const IMG = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp'];
 const VID = ['video/mp4' => 'mp4', 'video/quicktime' => 'mov', 'video/webm' => 'webm', 'video/x-m4v' => 'm4v', 'video/3gpp' => '3gp'];
@@ -46,6 +50,17 @@ header('X-Content-Type-Options: nosniff');
 foreach ([DATA_DIR, DATA_DIR . '/orig', DATA_DIR . '/thumb', TMP] as $d) {
     if (!is_dir($d) && !@mkdir($d, 0750, true)) { http_response_code(500); exit('No se puede crear ' . $d); }
 }
+
+// Visitante: id aleatorio en cookie HttpOnly. Se renueva en cada visita (los navegadores limitan a ~400 días).
+// En el índice se guarda solo un hash del id ("o"), y nunca se envía al navegador.
+$uid = $_COOKIE[COOKIE] ?? '';
+$newUid = !is_string($uid) || !preg_match('/^[a-f0-9]{32}$/', $uid);
+if ($newUid) $uid = bin2hex(random_bytes(16));
+if ($newUid || ($_GET['a'] ?? '') === '') {
+    $https = ($_SERVER['HTTPS'] ?? '') === 'on' || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+    setcookie(COOKIE, $uid, ['expires' => time() + 400 * 86400, 'path' => '/', 'secure' => $https, 'httponly' => true, 'samesite' => 'Lax']);
+}
+define('OWNER', substr(hash('sha256', 'photo-upload-glgo|' . $uid), 0, 24));
 
 // ======================================================================= helpers
 /** gzip para respuestas de texto (HTML/JSON). Fotos, videos y ZIP ya vienen comprimidos y no pasan por aquí. */
@@ -85,6 +100,35 @@ function live(array $recs): array {
 }
 function append_index(string $lines): void {
     file_put_contents(INDEX, $lines, FILE_APPEND | LOCK_EX);
+}
+
+/** ¿Está activado "Compartir con todos"? (lo cambia el admin; se guarda en data/settings.json) */
+function shared(): bool {
+    $j = is_file(SETTINGS) ? json_decode((string)@file_get_contents(SETTINGS), true) : null;
+    return !empty($j['shared']);
+}
+function set_shared(bool $v): void {
+    $tmp = SETTINGS . '.' . bin2hex(random_bytes(4));
+    file_put_contents($tmp, json_encode(['shared' => $v, 't' => time()]));
+    rename($tmp, SETTINGS);                            // reemplazo atómico
+}
+/** Un registro (archivo o lápida) es visible para el admin, para todos si está compartido, o para su dueño. */
+function can_see(array $r, bool $shared): bool {
+    return IS_ADMIN || $shared || (($r['o'] ?? '') === OWNER);
+}
+/** Lo que se envía al navegador: sin el dueño. */
+function pub(array $r): array {
+    unset($r['o']);
+    return $r;
+}
+/** Para miniaturas y originales: 404 si el archivo no es visible para este visitante. */
+function require_visible(string $f): void {
+    if (IS_ADMIN || shared()) return;
+    foreach (live(records()) as $r) {
+        if ($r['f'] === $f && ($r['o'] ?? '') === OWNER) return;
+    }
+    http_response_code(404);
+    exit;
 }
 
 function ini_bytes(string $k): int {
@@ -206,10 +250,10 @@ function finalize(string $part, string $id): array {
     $who = trim((string)($_POST['who'] ?? ''));
     $who = function_exists('mb_substr') ? mb_substr($who, 0, 40) : substr($who, 0, 40);
     $rec = ['f' => $name, 'n' => $who, 't' => time(), 'v' => (int)$isV, 'th' => (int)$hasTh,
-            's' => filesize($dst), 'c' => hash_file('crc32b', $dst)];
+            's' => filesize($dst), 'c' => hash_file('crc32b', $dst), 'o' => OWNER];
     append_index(json_encode($rec, JSON_UNESCAPED_UNICODE) . "\n");
     @touch(TMP . "/$id.done");                       // por si el cliente reintenta el último bloque
-    return $rec;
+    return pub($rec);
 }
 
 /** ZIP sin compresión generado al vuelo (sin archivo temporal), con ZIP64 para > 4 GB. */
@@ -273,10 +317,21 @@ function valid_name(): string {
 $a = $_GET['a'] ?? '';
 
 // Lista incremental: from=0 -> archivos vigentes; from=N -> registros nuevos desde N (incluye lápidas de borrado).
+// Solo se devuelve lo que este visitante puede ver; "s" indica si está activado "Compartir con todos".
 if ($a === 'list') {
     $recs = records();
     $from = max(0, (int)($_GET['from'] ?? 0));
-    json(['n' => count($recs), 'r' => $from === 0 ? live($recs) : array_slice($recs, $from)]);
+    $sh = shared();
+    $out = array_filter($from === 0 ? live($recs) : array_slice($recs, $from), fn($r) => can_see($r, $sh));
+    json(['n' => count($recs), 's' => (int)$sh, 'r' => array_map('pub', array_values($out))]);
+}
+
+// Interruptor "Compartir con todos" (solo admin)
+if ($a === 'share' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!IS_ADMIN) fail('No autorizado', 403);
+    $v = ($_POST['v'] ?? '') === '1';
+    set_shared($v);
+    json(['ok' => true, 's' => (int)$v]);
 }
 
 // Subida por bloques: id (32 hex), off, size, c (bloque); en el último bloque también who y poster.
@@ -331,14 +386,15 @@ if ($a === 'del' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!IS_ADMIN) fail('No autorizado', 403);
     $names = $_POST['f'] ?? [];
     $names = is_array($names) ? $names : [$names];
-    $vigentes = array_column(live(records()), 'f', 'f');
+    $vigentes = array_column(live(records()), null, 'f');
     $lines = '';
     $n = 0;
     foreach (array_unique($names) as $f) {
         if (!is_string($f) || !preg_match(NAME_RE, $f) || !isset($vigentes[$f])) continue;
         @unlink(DATA_DIR . '/orig/' . $f);
         @unlink(DATA_DIR . '/thumb/' . $f . '.jpg');
-        $lines .= json_encode(['d' => $f, 't' => time()]) . "\n";
+        // la lápida lleva el dueño: así solo le llega a quien podía ver el archivo
+        $lines .= json_encode(['d' => $f, 'o' => $vigentes[$f]['o'] ?? '', 't' => time()]) . "\n";
         $n++;
     }
     if ($lines !== '') append_index($lines);
@@ -346,17 +402,21 @@ if ($a === 'del' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 if ($a === 't') {
-    send_file(DATA_DIR . '/thumb/' . valid_name() . '.jpg', 'image/jpeg');
+    $f = valid_name();
+    require_visible($f);
+    send_file(DATA_DIR . '/thumb/' . $f . '.jpg', 'image/jpeg');
 }
 
 if ($a === 'o') {
     $f = valid_name();
+    require_visible($f);
     $mime = array_flip(IMG + VID)[pathinfo($f, PATHINFO_EXTENSION)];
     send_file(DATA_DIR . '/orig/' . $f, $mime, isset($_GET['dl']) ? $f : null);
 }
 
 if ($a === 'zip') {
-    $list = live(records());
+    $sh = shared();
+    $list = array_values(array_filter(live(records()), fn($r) => can_see($r, $sh)));
     if (!$list) { http_response_code(404); exit('Sin archivos'); }
     zip_stream($list);
 }
@@ -391,6 +451,9 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 .btn.danger{background:#dc2626;color:#fff}
 .btn:disabled{opacity:.5;cursor:default}
 #st{width:100%;font-size:13px;opacity:.8;min-height:1em;overflow-wrap:anywhere}
+#mode{width:100%;font-size:13px;padding:6px 10px;border-radius:8px;background:#f59e0b26;overflow-wrap:anywhere}
+#mode.on{background:#16a34a26}
+.btn.on{background:#16a34a;color:#fff}
 #pg{height:3px;background:#2563eb;width:0;transition:width .2s}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px;
   padding:4px max(4px,env(safe-area-inset-right)) max(4px,env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left))}
@@ -420,9 +483,11 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
   <label class="btn">Subir fotos y videos<input type="file" id="file" accept="image/*,video/*" multiple hidden></label>
   <a class="btn sec" id="zip">Descargar todo</a>
 <?php if (IS_ADMIN): ?>
+  <button class="btn sec" id="sharebtn" type="button"></button>
   <button class="btn sec" id="selbtn" type="button">Seleccionar</button>
   <button class="btn danger" id="delsel" type="button" hidden>Borrar (0)</button>
 <?php endif ?>
+  <div id="mode"></div>
   <div id="st"></div>
 </header>
 <div id="pg"></div>
@@ -449,6 +514,7 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 
 <script>
 const CHUNK = <?= chunk_bytes() ?>, MAXB = <?= MAX_BYTES ?>, ADMIN = <?= IS_ADMIN ? 'true' : 'false' ?>;
+let shared = <?= (int)shared() ?>;   // "Compartir con todos" (lo actualiza cada consulta de la lista)
 const K = new URLSearchParams(location.search).get('k');
 const api = q => '?k=' + encodeURIComponent(K) + '&' + q;
 const $ = id => document.getElementById(id);
@@ -464,6 +530,20 @@ who.onchange = () => { try { localStorage.setItem('who', who.value.trim()); } ca
 function refresh() {
   $('count').textContent = items.length ? '· ' + items.length : '';
   $('empty').hidden = !loaded || items.length > 0;
+  $('empty').textContent = shared || ADMIN ? 'Aún no hay nada. ¡Sube la primera foto!' : 'Aún no has subido nada desde este dispositivo.';
+  const mode = $('mode');
+  mode.classList.toggle('on', !!shared);
+  if (ADMIN) {
+    mode.textContent = shared ? '🔓 Compartido: todos los visitantes ven todas las fotos.'
+                              : '🔒 Privado: cada visitante ve solo lo que subió. Tú ves todo.';
+    $('sharebtn').textContent = shared ? 'Dejar privado' : 'Compartir con todos';
+    $('sharebtn').classList.toggle('on', !shared);
+  } else {
+    mode.hidden = !!shared && navigator.cookieEnabled;
+    mode.textContent = !navigator.cookieEnabled
+      ? '⚠️ Tu navegador bloquea cookies: no podrás ver lo que subas hasta que se compartan las fotos.'
+      : '🔒 Por ahora solo ves lo que subes desde este dispositivo y navegador. Cuando termine el evento se compartirán todas las fotos.';
+  }
   if (ADMIN) {
     $('selbtn').textContent = selMode ? 'Cancelar' : 'Seleccionar';
     $('delsel').hidden = !selMode;
@@ -481,6 +561,7 @@ function poll() {
       const r = await fetch(api('a=list&from=' + seen), {cache: 'no-store'});
       if (!r.ok) return;
       const j = await r.json();
+      if (j.s !== shared) { shared = j.s; clearAll(); again = true; refresh(); return; }   // cambió el modo: recargar todo
       if (j.n < seen) { clearAll(); again = true; return; }   // índice editado a mano: recargar todo
       for (const rec of j.r) rec.d ? removeItem(rec.d) : add(rec);
       seen = j.n; loaded = true;
@@ -522,6 +603,7 @@ function clearAll() {
   if (!box.hidden) closeBox();
   tiles.forEach(t => t.remove()); tiles.clear(); sel.clear(); items = []; seen = 0;
 }
+refresh();
 poll();
 setInterval(poll, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
@@ -736,6 +818,17 @@ function toggleSel(f) {
   refresh();
 }
 if (ADMIN) {
+  $('sharebtn').onclick = async () => {
+    const v = shared ? 0 : 1;
+    if (!confirm(v ? '¿Compartir TODAS las fotos con todos los visitantes?'
+                   : '¿Volver a privado? Cada visitante verá solo lo que subió.')) return;
+    const fd = new FormData(); fd.append('v', v);
+    try {
+      const j = await (await fetch(api('a=share'), {method: 'POST', body: fd})).json();
+      if (!j.ok) throw new Error(j.error);
+    } catch (e) { st.textContent = 'Error: ' + e.message; }
+    await poll();
+  };
   $('selbtn').onclick = () => {
     selMode = !selMode;
     if (!selMode) { sel.forEach(f => tiles.get(f)?.classList.remove('sel')); sel.clear(); }

@@ -3,7 +3,8 @@
 Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar fotos y videos** con un link privado, sin cuentas ni contraseñas.
 
 - Link de acceso: `https://fotos.tudominio.cl/?k=TOKEN`. Sin el token la respuesta es 404.
-- Link de administrador (`?k=TOKEN_ADMIN`, opcional): además permite borrar, de a uno desde el visor o varios con "Seleccionar". Los borrados desaparecen solos en los navegadores de todos.
+- **Privado por defecto:** cada visitante queda identificado por una cookie y solo ve lo que subió él desde ese navegador. Todos pueden seguir subiendo.
+- Link de administrador (`?k=TOKEN_ADMIN`, opcional): ve todo, puede borrar (de a uno desde el visor o varios con "Seleccionar") y tiene el botón **"Compartir con todos"**, que abre todas las fotos a todos los visitantes (y "Dejar privado" para volver atrás). Los cambios llegan solos a los navegadores abiertos.
 - Pensado para celulares: sin zoom automático al escribir, sin scroll horizontal, y el botón "atrás" cierra el visor en vez de salir del sitio.
 - HTML y JSON van comprimidos con gzip desde PHP (fotos, videos y ZIP ya vienen comprimidos).
 - Subida por bloques con reintentos y reanudación, así que los videos grandes pasan por proxies y WAF sin subir límites.
@@ -60,7 +61,7 @@ echo "Familia: https://fotos.tudominio.cl/?k=$TOKEN"
 echo "Admin:   https://fotos.tudominio.cl/?k=$ADMIN"
 ```
 
-En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS lo termina HAProxy.
+En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS lo termina HAProxy; agrega también `http-request set-header X-Forwarded-Proto https` en el frontend HTTPS para que la cookie del visitante salga marcada como `Secure`.
 
 ## Qué incluye el vhost
 
@@ -75,6 +76,13 @@ En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS 
 
 Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido) más unos KB. Si en algún momento pones Nginx delante, usa `client_max_body_size 16m` (el valor por defecto es 1 MB).
 
+## Modo privado y compartido
+
+- Al entrar, cada navegador recibe la cookie `fotos_uid` (aleatoria, `HttpOnly`, `SameSite=Lax`, se renueva en cada visita; los navegadores la mantienen hasta ~400 días). En el índice se guarda solo un hash de ella como dueño (`"o"`), y el dueño nunca se envía al navegador.
+- En modo privado, la lista, las miniaturas, los originales y el ZIP de cada visitante incluyen solo lo suyo; pedir un archivo ajeno da 404.
+- El estado del interruptor se guarda en `data/settings.json` (`{"shared": true|false}`).
+- La cookie es por dispositivo y navegador: si alguien sube desde el celular y luego entra desde el PC, o borra las cookies, no verá lo anterior hasta que el admin comparta todo. Las fotos subidas antes de esta función no tienen dueño, así que solo el admin las ve hasta compartir.
+
 ## Administración
 
 - **Borrar:** entra con el link de administrador. El borrado elimina el original y la miniatura, y agrega una línea `{"d": nombre}` a `data/index.jsonl`, que solo crece.
@@ -86,5 +94,5 @@ Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido)
 
 ## Notas
 
-- El link es la credencial: quien tenga el familiar puede ver, descargar y subir; solo el de administrador puede borrar.
+- El link es la credencial: con el familiar se sube y se ve lo propio (o todo, si está compartido); solo el de administrador ve todo, borra y comparte.
 - Los videos HEVC de iPhone (`.mov`) se reproducen en Safari y en equipos con soporte HEVC. En otros navegadores puede que solo se puedan descargar.
