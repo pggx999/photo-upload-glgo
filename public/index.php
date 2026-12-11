@@ -408,6 +408,9 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 #box .bar{display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;color:#fff;
   padding:10px max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}
 #binfo{font-size:13px;opacity:.8;width:100%;text-align:center;overflow-wrap:anywhere}
+#drop{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:#1e40afd9;color:#fff;pointer-events:none}
+#drop div{width:100%;height:100%;display:grid;place-items:center;border:3px dashed #fff9;border-radius:16px;font-size:22px;font-weight:600;text-align:center}
+@media (hover:hover) and (pointer:fine){#st:empty::before{content:'También puedes arrastrar fotos, videos o carpetas a esta ventana.';opacity:.75}}
 </style>
 </head>
 <body>
@@ -425,6 +428,7 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 <div id="pg"></div>
 <div id="grid"></div>
 <div id="empty" hidden>Aún no hay nada. ¡Sube la primera foto!</div>
+<div id="drop" hidden><div>Suelta aquí tus fotos y videos</div></div>
 
 <div id="box" hidden>
   <div id="stage">
@@ -589,20 +593,93 @@ async function upload(file, onp) {
     off = j.next;
   }
 }
-$('file').onchange = async e => {
-  const files = [...e.target.files]; e.target.value = '';
-  const errs = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i], lbl = `Subiendo ${i + 1} de ${files.length} (${mb(f.size)})`;
-    st.textContent = lbl + '…'; pg.style.width = '0';
-    try {
-      await upload(f, p => { pg.style.width = (p * 100) + '%'; st.textContent = `${lbl} ${Math.round(p * 100)}%`; });
-    } catch (err) { errs.push(f.name + ': ' + err.message); }
-    poll();
+// ---------------------------------------------------------------- cola de subida
+// Una sola cola para todo: botón, arrastrar y soltar. Se pueden agregar más archivos mientras se sube.
+const PARALLEL = 3;
+const Q = {list: [], workers: 0, total: 0, done: 0, bytesTotal: 0, bytesDone: 0, active: new Map(), failed: [], skipped: 0};
+const isMedia = f => /^(image|video)\//.test(f.type) || /\.(jpe?g|png|gif|webp|heic|heif|mp4|mov|m4v|webm|3gp)$/i.test(f.name);
+
+function enqueue(files) {
+  if (!Q.workers) Object.assign(Q, {total: 0, done: 0, bytesTotal: 0, bytesDone: 0, failed: [], skipped: 0});
+  const ok = files.filter(isMedia);
+  Q.skipped += files.length - ok.length;
+  for (const f of ok) { Q.list.push(f); Q.total++; Q.bytesTotal += f.size; }
+  while (Q.workers < PARALLEL && Q.list.length) worker();   // cada worker toma un archivo al partir
+  Q.workers ? showProgress() : finish();
+}
+async function worker() {
+  Q.workers++;
+  while (Q.list.length) {
+    const f = Q.list.shift();
+    Q.active.set(f, 0);
+    try { await upload(f, p => { Q.active.set(f, p * f.size); showProgress(); }); }
+    catch (err) { Q.failed.push(f.name + ': ' + err.message); }
+    Q.active.delete(f); Q.done++; Q.bytesDone += f.size;
+    showProgress(); poll();
   }
+  if (--Q.workers === 0) finish();
+}
+function showProgress() {
+  let sent = Q.bytesDone;
+  Q.active.forEach(b => sent += b);
+  const p = Q.bytesTotal ? sent / Q.bytesTotal : 0;
+  pg.style.width = (p * 100) + '%';
+  st.textContent = `Subiendo… ${Q.done} de ${Q.total} listos (${Math.round(p * 100)}%)`
+    + (Q.failed.length ? ` · ${Q.failed.length} con error` : '');
+}
+function finish() {
   pg.style.width = '0';
-  st.textContent = errs.length ? 'Con errores → ' + errs.join(' | ') : `✓ ${files.length} archivo(s) subido(s)`;
+  const ok = Q.done - Q.failed.length;
+  let msg = Q.total ? `✓ ${ok} archivo(s) subido(s)` : '';
+  if (Q.skipped) msg += (msg ? ' · ' : '') + `se omitieron ${Q.skipped} que no son fotos ni videos`;
+  if (Q.failed.length) msg += ` · ${Q.failed.length} con error → ` + Q.failed.join(' | ');
+  st.textContent = msg;
+}
+addEventListener('beforeunload', e => { if (Q.workers) { e.preventDefault(); e.returnValue = ''; } });
+
+$('file').onchange = e => { const files = [...e.target.files]; e.target.value = ''; enqueue(files); };
+
+// ---------------------------------------------------------------- arrastrar y soltar (archivos o carpetas)
+function filesFromDrop(dt) {
+  // Las entradas se leen antes del primer await: el DataTransfer deja de ser válido al terminar el evento
+  const entries = [...(dt.items || [])].map(i => i.webkitGetAsEntry ? i.webkitGetAsEntry() : null).filter(Boolean);
+  const plain = [...dt.files];
+  if (!entries.length) return Promise.resolve(plain);
+  const out = [];
+  const walk = async en => {
+    if (en.isFile) {
+      const f = await new Promise(res => en.file(res, () => res(null)));
+      if (f) out.push(f);
+    } else if (en.isDirectory) {
+      const rd = en.createReader();
+      for (;;) {   // readEntries entrega en tandas (≈100); se repite hasta que vuelva vacío
+        const batch = await new Promise(res => rd.readEntries(res, () => res([])));
+        if (!batch.length) break;
+        for (const c of batch) await walk(c);
+      }
+    }
+  };
+  return (async () => { for (const en of entries) await walk(en); return out; })();
+}
+const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+let dropT = 0;
+const dragOn = e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  $('drop').hidden = false;
+  clearTimeout(dropT);
+  dropT = setTimeout(() => { $('drop').hidden = true; }, 250);   // se oculta solo si el arrastre sale de la ventana
 };
+addEventListener('dragenter', dragOn);
+addEventListener('dragover', dragOn);
+addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  clearTimeout(dropT);
+  $('drop').hidden = true;
+  filesFromDrop(e.dataTransfer).then(enqueue);
+});
 
 // ---------------------------------------------------------------- visor (el botón "atrás" del celular lo cierra)
 function stopMedia() { bvid.pause(); bvid.removeAttribute('src'); bvid.removeAttribute('poster'); bvid.load(); bimg.removeAttribute('src'); }

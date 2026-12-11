@@ -7,6 +7,7 @@ Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar 
 - Pensado para celulares: sin zoom automático al escribir, sin scroll horizontal, y el botón "atrás" cierra el visor en vez de salir del sitio.
 - HTML y JSON van comprimidos con gzip desde PHP (fotos, videos y ZIP ya vienen comprimidos).
 - Subida por bloques con reintentos y reanudación, así que los videos grandes pasan por proxies y WAF sin subir límites.
+- En PC se puede arrastrar y soltar fotos, videos o carpetas completas (con subcarpetas). Hay una sola cola de subida, 3 archivos en paralelo, y se pueden agregar más (soltando o con el botón) mientras sube; avisa antes de cerrar la pestaña si quedan pendientes.
 - La galería se actualiza sola cada 10 s, la más nueva primero.
 - Visor de fotos y reproductor de video con soporte de `Range`, lo que permite adelantar y es necesario para que el video funcione en iPhone.
 - "Descargar todo" genera el ZIP al vuelo (sin archivo temporal, ZIP64 para más de 4 GB).
