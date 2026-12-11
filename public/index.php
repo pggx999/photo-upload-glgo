@@ -2,15 +2,17 @@
 /**
  * photo-upload-glgo — galería familiar de fotos y videos en un solo archivo.
  * Sin cuentas: se entra con https://dominio/?k=TOKEN (el link es la llave).
+ * Con el token de administrador (?k=TOKEN_ADMIN) además se puede borrar.
  *
  * Configuración (variables de entorno, p. ej. SetEnv en el vhost de Apache,
  * o ../config.php que retorne un array con las mismas claves):
- *   FOTOS_KEY     token de acceso (obligatorio, mín. 16 caracteres)
- *   FOTOS_TITLE   título de la página
- *   FOTOS_DATA    carpeta de datos (por defecto ../data, fuera del DocumentRoot)
- *   FOTOS_MAX_MB  tamaño máximo por archivo en MB (por defecto 4096)
+ *   FOTOS_KEY        token de acceso familiar (obligatorio, mín. 16 caracteres)
+ *   FOTOS_ADMIN_KEY  token de administrador para borrar (opcional, mín. 16, distinto del anterior)
+ *   FOTOS_TITLE      título de la página
+ *   FOTOS_DATA       carpeta de datos (por defecto ../data, fuera del DocumentRoot)
+ *   FOTOS_MAX_MB     tamaño máximo por archivo en MB (por defecto 4096)
  *
- * Requiere PHP >= 8.0 con gd y fileinfo. Opcional: exif, ffmpeg (miniaturas de video).
+ * Requiere PHP >= 8.0 con gd y fileinfo. Opcional: exif, zlib (gzip), ffmpeg (miniaturas de video).
  */
 declare(strict_types=1);
 date_default_timezone_set('America/Santiago');
@@ -19,6 +21,7 @@ $cfg = is_file(dirname(__DIR__) . '/config.php') ? (array)require dirname(__DIR_
 $env = fn(string $k, string $def = ''): string => (string)($cfg[$k] ?? $_SERVER[$k] ?? (getenv($k) ?: $def));
 
 define('KEY',       $env('FOTOS_KEY'));
+define('ADMIN_KEY', $env('FOTOS_ADMIN_KEY'));
 define('TITLE',     $env('FOTOS_TITLE', 'Fotos de la familia'));
 define('DATA_DIR',  rtrim($env('FOTOS_DATA', dirname(__DIR__) . '/data'), '/'));
 define('MAX_BYTES', max(1, (int)$env('FOTOS_MAX_MB', '4096')) * 1048576);
@@ -32,7 +35,9 @@ const NAME_RE = '/^\d{8}-\d{6}-[a-f0-9]{8}\.(jpg|png|gif|webp|mp4|mov|webm|m4v|3
 if (strlen(KEY) < 16) { http_response_code(500); exit('Configura FOTOS_KEY (mínimo 16 caracteres).'); }
 
 $k = $_GET['k'] ?? '';
-if (!is_string($k) || !hash_equals(KEY, $k)) { http_response_code(404); exit; }
+$k = is_string($k) ? $k : '';
+define('IS_ADMIN', strlen(ADMIN_KEY) >= 16 && ADMIN_KEY !== KEY && hash_equals(ADMIN_KEY, $k));
+if (!IS_ADMIN && !hash_equals(KEY, $k)) { http_response_code(404); exit; }
 
 header('X-Robots-Tag: noindex, nofollow');
 header('Referrer-Policy: no-referrer');          // el token no se filtra por Referer
@@ -43,16 +48,23 @@ foreach ([DATA_DIR, DATA_DIR . '/orig', DATA_DIR . '/thumb', TMP] as $d) {
 }
 
 // ======================================================================= helpers
+/** gzip para respuestas de texto (HTML/JSON). Fotos, videos y ZIP ya vienen comprimidos y no pasan por aquí. */
+function gz(): void {
+    if (extension_loaded('zlib') && !ini_get('zlib.output_compression')) ob_start('ob_gzhandler');
+}
+
 function json(mixed $d, int $code = 200): void {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
+    gz();
     echo json_encode($d, JSON_UNESCAPED_UNICODE);
     exit;
 }
 function fail(string $m, int $code = 400): void { json(['ok' => false, 'error' => $m], $code); }
 
-function items(): array {
+/** Registros crudos del índice (solo se agregan líneas: archivos y lápidas {"d": nombre} de borrados). */
+function records(): array {
     if (!is_file(INDEX)) return [];
     $fh = fopen(INDEX, 'r');
     flock($fh, LOCK_SH);
@@ -64,6 +76,15 @@ function items(): array {
     flock($fh, LOCK_UN);
     fclose($fh);
     return $out;
+}
+/** Archivos vigentes (sin los borrados). */
+function live(array $recs): array {
+    $del = [];
+    foreach ($recs as $r) if (isset($r['d'])) $del[$r['d']] = true;
+    return array_values(array_filter($recs, fn($r) => isset($r['f']) && !isset($del[$r['f']])));
+}
+function append_index(string $lines): void {
+    file_put_contents(INDEX, $lines, FILE_APPEND | LOCK_EX);
 }
 
 function ini_bytes(string $k): int {
@@ -123,7 +144,8 @@ function save_thumb(GdImage $img, string $dst): void {
     $t = imagecreatetruecolor(max(1, (int)round($w * $s)), max(1, (int)round($h * $s)));
     imagefill($t, 0, 0, imagecolorallocate($t, 255, 255, 255));
     imagecopyresampled($t, $img, 0, 0, 0, 0, imagesx($t), imagesy($t), $w, $h);
-    imagejpeg($t, $dst, 82);
+    imageinterlace($t, true);                              // JPEG progresivo: se ve antes en conexiones lentas
+    imagejpeg($t, $dst, 80);
 }
 
 function image_thumb(string $src, string $mime, string $dst): bool {
@@ -185,7 +207,7 @@ function finalize(string $part, string $id): array {
     $who = function_exists('mb_substr') ? mb_substr($who, 0, 40) : substr($who, 0, 40);
     $rec = ['f' => $name, 'n' => $who, 't' => time(), 'v' => (int)$isV, 'th' => (int)$hasTh,
             's' => filesize($dst), 'c' => hash_file('crc32b', $dst)];
-    file_put_contents(INDEX, json_encode($rec, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
+    append_index(json_encode($rec, JSON_UNESCAPED_UNICODE) . "\n");
     @touch(TMP . "/$id.done");                       // por si el cliente reintenta el último bloque
     return $rec;
 }
@@ -250,8 +272,11 @@ function valid_name(): string {
 // ======================================================================= acciones
 $a = $_GET['a'] ?? '';
 
+// Lista incremental: from=0 -> archivos vigentes; from=N -> registros nuevos desde N (incluye lápidas de borrado).
 if ($a === 'list') {
-    json(array_slice(items(), max(0, (int)($_GET['from'] ?? 0))));
+    $recs = records();
+    $from = max(0, (int)($_GET['from'] ?? 0));
+    json(['n' => count($recs), 'r' => $from === 0 ? live($recs) : array_slice($recs, $from)]);
 }
 
 // Subida por bloques: id (32 hex), off, size, c (bloque); en el último bloque también who y poster.
@@ -300,6 +325,26 @@ if ($a === 'up' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     json(['ok' => true, 'done' => true, 'item' => finalize($part, $id)]);
 }
 
+// Borrado (solo con el token de administrador): f[] = nombres. Deja una lápida en el índice para que
+// todos los navegadores abiertos quiten el archivo en su siguiente actualización.
+if ($a === 'del' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!IS_ADMIN) fail('No autorizado', 403);
+    $names = $_POST['f'] ?? [];
+    $names = is_array($names) ? $names : [$names];
+    $vigentes = array_column(live(records()), 'f', 'f');
+    $lines = '';
+    $n = 0;
+    foreach (array_unique($names) as $f) {
+        if (!is_string($f) || !preg_match(NAME_RE, $f) || !isset($vigentes[$f])) continue;
+        @unlink(DATA_DIR . '/orig/' . $f);
+        @unlink(DATA_DIR . '/thumb/' . $f . '.jpg');
+        $lines .= json_encode(['d' => $f, 't' => time()]) . "\n";
+        $n++;
+    }
+    if ($lines !== '') append_index($lines);
+    json(['ok' => true, 'deleted' => $n]);
+}
+
 if ($a === 't') {
     send_file(DATA_DIR . '/thumb/' . valid_name() . '.jpg', 'image/jpeg');
 }
@@ -311,57 +356,75 @@ if ($a === 'o') {
 }
 
 if ($a === 'zip') {
-    $list = items();
+    $list = live(records());
     if (!$list) { http_response_code(404); exit('Sin archivos'); }
     zip_stream($list);
 }
 
 // ======================================================================= página
+header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-cache');
+gz();
 ?><!doctype html>
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#18181b">
 <link rel="icon" href="data:,">
 <title><?= htmlspecialchars(TITLE) ?></title>
 <style>
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;font:15px/1.4 system-ui,-apple-system,sans-serif;background:#f4f4f5;color:#18181b}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation}
+body{margin:0;overflow-x:clip;font:15px/1.4 system-ui,-apple-system,sans-serif;background:#f4f4f5;color:#18181b;-webkit-tap-highlight-color:transparent}
+body.lock{overflow:hidden}
 @media (prefers-color-scheme:dark){body{background:#18181b;color:#f4f4f5}}
-header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;background:inherit;border-bottom:1px solid #8883}
-h1{font-size:18px;margin:0 auto 0 0}
-input[type=text]{padding:8px 10px;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;width:9em;font:inherit}
-.btn{padding:8px 14px;border-radius:8px;border:0;background:#2563eb;color:#fff;cursor:pointer;text-decoration:none;font:inherit;display:inline-block}
+header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:inherit;border-bottom:1px solid #8883;
+  padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 10px max(12px,env(safe-area-inset-left))}
+h1{font-size:18px;margin:0 auto 0 0;min-width:0;overflow-wrap:anywhere}
+.adm{font-size:11px;font-weight:600;background:#dc2626;color:#fff;padding:2px 6px;border-radius:4px;vertical-align:middle}
+input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:16px}
+.btn{padding:8px 14px;border-radius:8px;border:0;background:#2563eb;color:#fff;cursor:pointer;text-decoration:none;font:inherit;font-size:16px;display:inline-block;white-space:nowrap}
 .btn.sec{background:#8883;color:inherit}
-#st{width:100%;font-size:13px;opacity:.8;min-height:1em}
+.btn.danger{background:#dc2626;color:#fff}
+.btn:disabled{opacity:.5;cursor:default}
+#st{width:100%;font-size:13px;opacity:.8;min-height:1em;overflow-wrap:anywhere}
 #pg{height:3px;background:#2563eb;width:0;transition:width .2s}
-#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px;padding:4px}
-.ph{position:relative;aspect-ratio:1;overflow:hidden;background:#8882;display:block}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px;
+  padding:4px max(4px,env(safe-area-inset-right)) max(4px,env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left))}
+.ph{position:relative;aspect-ratio:1;overflow:hidden;background:#8882;display:block;min-width:0}
 .ph.vid{background:#27272a}
 .ph img{width:100%;height:100%;object-fit:cover;display:block}
 .ph span{position:absolute;left:0;right:0;bottom:0;padding:2px 6px;font-size:12px;color:#fff;background:linear-gradient(transparent,#0009);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ph i{position:absolute;top:6px;right:6px;width:26px;height:26px;border-radius:50%;background:#0009;color:#fff;font-style:normal;font-size:11px;display:grid;place-items:center}
+.ph.sel{outline:4px solid #2563eb;outline-offset:-4px}
+.ph.sel::after{content:'✓';position:absolute;top:6px;left:6px;width:24px;height:24px;border-radius:50%;background:#2563eb;color:#fff;font-size:14px;display:grid;place-items:center}
 #empty{padding:40px;text-align:center;opacity:.6}
-#box{position:fixed;inset:0;z-index:9;background:#000e;display:flex;flex-direction:column}
+#box{position:fixed;inset:0;z-index:9;background:#000;display:flex;flex-direction:column;overscroll-behavior:contain}
 #stage{flex:1;min-height:0;display:flex}
 #bimg,#bvid{flex:1;min-width:0;min-height:0;width:100%;height:100%;object-fit:contain}
-#box .bar{display:flex;gap:8px;align-items:center;justify-content:center;padding:10px;color:#fff;flex-wrap:wrap}
-#binfo{font-size:13px;opacity:.8;width:100%;text-align:center}
+#box .bar{display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;color:#fff;
+  padding:10px max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}
+#binfo{font-size:13px;opacity:.8;width:100%;text-align:center;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
 <header>
-  <h1><?= htmlspecialchars(TITLE) ?> <small id="count" style="font-weight:400;opacity:.6"></small></h1>
-  <input type="text" id="who" placeholder="Tu nombre" maxlength="40">
+  <h1><?= htmlspecialchars(TITLE) ?> <small id="count" style="font-weight:400;opacity:.6"></small><?= IS_ADMIN ? ' <span class="adm">ADMIN</span>' : '' ?></h1>
+  <input type="text" id="who" placeholder="Tu nombre" maxlength="40" autocomplete="given-name">
   <label class="btn">Subir fotos y videos<input type="file" id="file" accept="image/*,video/*" multiple hidden></label>
   <a class="btn sec" id="zip">Descargar todo</a>
+<?php if (IS_ADMIN): ?>
+  <button class="btn sec" id="selbtn" type="button">Seleccionar</button>
+  <button class="btn danger" id="delsel" type="button" hidden>Borrar (0)</button>
+<?php endif ?>
   <div id="st"></div>
 </header>
 <div id="pg"></div>
 <div id="grid"></div>
-<div id="empty">Aún no hay nada. ¡Sube la primera foto!</div>
+<div id="empty" hidden>Aún no hay nada. ¡Sube la primera foto!</div>
 
 <div id="box" hidden>
   <div id="stage">
@@ -369,26 +432,41 @@ input[type=text]{padding:8px 10px;border:1px solid #8886;border-radius:8px;backg
     <video id="bvid" controls playsinline preload="metadata" hidden></video>
   </div>
   <div class="bar">
-    <button class="btn sec" id="prev">‹</button>
+    <button class="btn sec" id="prev" type="button">‹</button>
     <a class="btn" id="bdl">Descargar</a>
-    <button class="btn sec" id="next">›</button>
-    <button class="btn sec" id="close">✕</button>
+    <button class="btn sec" id="next" type="button">›</button>
+<?php if (IS_ADMIN): ?>
+    <button class="btn danger" id="bdel" type="button">Borrar</button>
+<?php endif ?>
+    <button class="btn sec" id="close" type="button">✕</button>
     <div id="binfo"></div>
   </div>
 </div>
 
 <script>
-const CHUNK = <?= chunk_bytes() ?>, MAXB = <?= MAX_BYTES ?>;
+const CHUNK = <?= chunk_bytes() ?>, MAXB = <?= MAX_BYTES ?>, ADMIN = <?= IS_ADMIN ? 'true' : 'false' ?>;
 const K = new URLSearchParams(location.search).get('k');
 const api = q => '?k=' + encodeURIComponent(K) + '&' + q;
 const $ = id => document.getElementById(id);
-const grid = $('grid'), st = $('st'), pg = $('pg'), who = $('who'), bimg = $('bimg'), bvid = $('bvid');
+const grid = $('grid'), st = $('st'), pg = $('pg'), who = $('who'), box = $('box'), bimg = $('bimg'), bvid = $('bvid');
 const mb = b => (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
-let items = [], cur = -1;
+let items = [], seen = 0, cur = -1, selMode = false, loaded = false;   // items: de más antiguo a más nuevo
+const tiles = new Map(), sel = new Set();
 
 $('zip').href = api('a=zip');
 try { who.value = localStorage.getItem('who') || ''; } catch (e) {}
 who.onchange = () => { try { localStorage.setItem('who', who.value.trim()); } catch (e) {} };
+
+function refresh() {
+  $('count').textContent = items.length ? '· ' + items.length : '';
+  $('empty').hidden = !loaded || items.length > 0;
+  if (ADMIN) {
+    $('selbtn').textContent = selMode ? 'Cancelar' : 'Seleccionar';
+    $('delsel').hidden = !selMode;
+    $('delsel').disabled = !sel.size;
+    $('delsel').textContent = `Borrar (${sel.size})`;
+  }
+}
 
 // ---------------------------------------------------------------- galería (polling incremental)
 let pollP = null, again = false;
@@ -396,24 +474,49 @@ function poll() {
   if (pollP) { again = true; return pollP; }
   pollP = (async () => {
     try {
-      const r = await fetch(api('a=list&from=' + items.length), {cache: 'no-store'});
-      if (r.ok) (await r.json()).forEach(add);
+      const r = await fetch(api('a=list&from=' + seen), {cache: 'no-store'});
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j.n < seen) { clearAll(); again = true; return; }   // índice editado a mano: recargar todo
+      for (const rec of j.r) rec.d ? removeItem(rec.d) : add(rec);
+      seen = j.n; loaded = true;
+      refresh();
     } catch (e) {}
   })().finally(() => { pollP = null; if (again) { again = false; poll(); } });
   return pollP;
 }
 function add(it) {
-  const i = items.push(it) - 1;
+  if (!it.f || tiles.has(it.f)) return;
+  items.push(it);
   const a = document.createElement('a');
   a.className = 'ph' + (it.v ? ' vid' : '');
   a.href = api('a=o&f=' + it.f);
-  a.onclick = e => { e.preventDefault(); openBox(i); };
-  if (it.th) { const img = new Image(); img.loading = 'lazy'; img.alt = ''; img.src = api('a=t&f=' + it.f); a.append(img); }
+  a.onclick = e => {
+    e.preventDefault();
+    if (selMode) toggleSel(it.f); else openBox(items.findIndex(x => x.f === it.f));
+  };
+  if (it.th) {
+    const img = new Image(); img.loading = 'lazy'; img.decoding = 'async'; img.alt = '';
+    img.src = api('a=t&f=' + it.f); a.append(img);
+  }
   if (it.v) { const b = document.createElement('i'); b.textContent = '▶'; a.append(b); }
   if (it.n) { const s = document.createElement('span'); s.textContent = it.n; a.append(s); }
+  tiles.set(it.f, a);
   grid.prepend(a);
-  $('count').textContent = '· ' + items.length;
-  $('empty').hidden = true;
+}
+function removeItem(f) {
+  const i = items.findIndex(x => x.f === f);
+  if (i < 0) return;
+  items.splice(i, 1);
+  tiles.get(f)?.remove(); tiles.delete(f); sel.delete(f);
+  if (!box.hidden) {
+    if (i === cur) items.length ? openBox(Math.min(i, items.length - 1)) : closeBox();
+    else if (i < cur) cur--;
+  }
+}
+function clearAll() {
+  if (!box.hidden) closeBox();
+  tiles.forEach(t => t.remove()); tiles.clear(); sel.clear(); items = []; seen = 0;
 }
 poll();
 setInterval(poll, 10000);
@@ -501,7 +604,7 @@ $('file').onchange = async e => {
   st.textContent = errs.length ? 'Con errores → ' + errs.join(' | ') : `✓ ${files.length} archivo(s) subido(s)`;
 };
 
-// ---------------------------------------------------------------- visor
+// ---------------------------------------------------------------- visor (el botón "atrás" del celular lo cierra)
 function stopMedia() { bvid.pause(); bvid.removeAttribute('src'); bvid.removeAttribute('poster'); bvid.load(); bimg.removeAttribute('src'); }
 function openBox(i) {
   if (i < 0 || i >= items.length) return;
@@ -512,25 +615,66 @@ function openBox(i) {
   else bimg.src = api('a=o&f=' + it.f);
   $('bdl').href = api('a=o&dl=1&f=' + it.f);
   $('binfo').textContent = [it.n, new Date(it.t * 1000).toLocaleString('es-CL'), it.s ? mb(it.s) : ''].filter(Boolean).join(' · ');
-  $('box').hidden = false;
+  if (box.hidden) {
+    box.hidden = false;
+    document.body.classList.add('lock');
+    history.pushState({box: 1}, '');
+  }
 }
-const closeBox = () => { stopMedia(); $('box').hidden = true; };
+function hideBox() { stopMedia(); box.hidden = true; document.body.classList.remove('lock'); }
+function closeBox() { if (history.state && history.state.box) history.back(); else hideBox(); }
+addEventListener('popstate', () => { if (!box.hidden) hideBox(); });
 $('prev').onclick = () => openBox(cur + 1);   // más nuevo (la grilla va de nuevo a antiguo)
 $('next').onclick = () => openBox(cur - 1);   // más antiguo
 $('close').onclick = closeBox;
 document.addEventListener('keydown', e => {
-  if ($('box').hidden) return;
+  if (box.hidden) return;
   if (e.key === 'Escape') closeBox();
   if (e.key === 'ArrowLeft') openBox(cur + 1);
   if (e.key === 'ArrowRight') openBox(cur - 1);
 });
 let x0 = null;
-bimg.addEventListener('touchstart', e => { x0 = e.touches[0].clientX; }, {passive: true});
+bimg.addEventListener('touchstart', e => { x0 = e.touches.length === 1 ? e.touches[0].clientX : null; }, {passive: true});
 bimg.addEventListener('touchend', e => {
-  if (x0 === null) return;
+  if (x0 === null || window.visualViewport?.scale > 1.05) { x0 = null; return; }   // sin cambiar de foto si está con zoom
   const dx = e.changedTouches[0].clientX - x0; x0 = null;
   if (Math.abs(dx) > 50) openBox(dx > 0 ? cur + 1 : cur - 1);
 });
+
+// ---------------------------------------------------------------- administración (solo con token de admin)
+async function del(fs) {
+  const fd = new FormData();
+  fs.forEach(f => fd.append('f[]', f));
+  try {
+    const r = await fetch(api('a=del'), {method: 'POST', body: fd});
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error);
+    st.textContent = `🗑 ${j.deleted} archivo(s) borrado(s)`;
+  } catch (e) { st.textContent = 'Error al borrar: ' + e.message; }
+  await poll();
+}
+function toggleSel(f) {
+  sel.has(f) ? sel.delete(f) : sel.add(f);
+  tiles.get(f)?.classList.toggle('sel', sel.has(f));
+  refresh();
+}
+if (ADMIN) {
+  $('selbtn').onclick = () => {
+    selMode = !selMode;
+    if (!selMode) { sel.forEach(f => tiles.get(f)?.classList.remove('sel')); sel.clear(); }
+    refresh();
+  };
+  $('delsel').onclick = async () => {
+    if (!sel.size || !confirm(`¿Borrar ${sel.size} archivo(s)? No se puede deshacer.`)) return;
+    await del([...sel]);
+    sel.forEach(f => tiles.get(f)?.classList.remove('sel'));
+    selMode = false; sel.clear(); refresh();
+  };
+  $('bdel').onclick = async () => {
+    const it = items[cur];
+    if (it && confirm('¿Borrar este archivo? No se puede deshacer.')) await del([it.f]);
+  };
+}
 </script>
 </body>
 </html>

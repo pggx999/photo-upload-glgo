@@ -3,6 +3,9 @@
 Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar fotos y videos** con un link privado, sin cuentas ni contraseñas.
 
 - Link de acceso: `https://fotos.tudominio.cl/?k=TOKEN`. Sin el token la respuesta es 404.
+- Link de administrador (`?k=TOKEN_ADMIN`, opcional): además permite borrar, de a uno desde el visor o varios con "Seleccionar". Los borrados desaparecen solos en los navegadores de todos.
+- Pensado para celulares: sin zoom automático al escribir, sin scroll horizontal, y el botón "atrás" cierra el visor en vez de salir del sitio.
+- HTML y JSON van comprimidos con gzip desde PHP (fotos, videos y ZIP ya vienen comprimidos).
 - Subida por bloques con reintentos y reanudación, así que los videos grandes pasan por proxies y WAF sin subir límites.
 - La galería se actualiza sola cada 10 s, la más nueva primero.
 - Visor de fotos y reproductor de video con soporte de `Range`, lo que permite adelantar y es necesario para que el video funcione en iPhone.
@@ -44,15 +47,16 @@ cp photo-upload-glgo/deploy/php-fpm/fotos.conf /etc/php/8.2/fpm/pool.d/fotos.con
 # 3. Virtual host con el token generado
 cp photo-upload-glgo/deploy/apache/fotos.conf /etc/apache2/sites-available/fotos.conf
 chmod 640 /etc/apache2/sites-available/fotos.conf
-TOKEN=$(openssl rand -hex 16)
-sed -i "s/PEGA_AQUI_EL_TOKEN/$TOKEN/" /etc/apache2/sites-available/fotos.conf
+TOKEN=$(openssl rand -hex 16); ADMIN=$(openssl rand -hex 16)
+sed -i -e "s/PEGA_AQUI_EL_TOKEN_ADMIN/$ADMIN/" -e "s/PEGA_AQUI_EL_TOKEN/$TOKEN/" /etc/apache2/sites-available/fotos.conf
 nano /etc/apache2/sites-available/fotos.conf     # ServerName e IP del pfSense/WAF (RemoteIPInternalProxy)
 
 # 4. Activar
 a2enmod proxy_fcgi remoteip
 a2ensite fotos
 php-fpm8.2 -t && apachectl configtest && systemctl reload php8.2-fpm apache2
-echo "https://fotos.tudominio.cl/?k=$TOKEN"
+echo "Familia: https://fotos.tudominio.cl/?k=$TOKEN"
+echo "Admin:   https://fotos.tudominio.cl/?k=$ADMIN"
 ```
 
 En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS lo termina HAProxy.
@@ -60,19 +64,20 @@ En HAProxy, el backend apunta al puerto 80 del LXC con `option forwardfor`. TLS 
 ## Qué incluye el vhost
 
 - Solo `public/` queda expuesto; `data/` y `config.php` están fuera del DocumentRoot. Los archivos ocultos devuelven 403.
-- El token y el título se pasan con `SetEnv`, así que no quedan en el repo.
+- Los tokens y el título se pasan con `SetEnv`, así que no quedan en el repo. Si `FOTOS_ADMIN_KEY` está vacío o es igual a `FOTOS_KEY`, el modo administrador queda desactivado.
 - `SetEnv ap_trust_cgilike_cl 1`: desde Apache 2.4.59 (y en Debian 12 parchado por CVE-2024-24795), Apache descarta el `Content-Length` que envía PHP-FPM. Con esto se conserva, para que el navegador muestre tamaño y progreso al descargar videos y el ZIP.
 - `RemoteIPHeader X-Forwarded-For` para registrar la IP real del cliente.
 - Un log que no incluye la query string, para que el token no quede registrado.
 - `LimitRequestBody` de 16 MB (los bloques de subida pesan ≤ 8 MB) y `ProxyTimeout 300`.
 
-## WAF / proxies
+## Proxies
 
-Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido) más unos KB. Si pasa por Nginx + ModSecurity, usa `client_max_body_size 16m` (el valor por defecto es 1 MB) y deja `SecRequestBodyLimit` por encima de 16 MB.
+Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido) más unos KB. Si en algún momento pones Nginx delante, usa `client_max_body_size 16m` (el valor por defecto es 1 MB).
 
 ## Administración
 
-- **Borrar un archivo:** elimina `data/orig/NOMBRE`, `data/thumb/NOMBRE.jpg` y su línea en `data/index.jsonl`.
+- **Borrar:** entra con el link de administrador. El borrado elimina el original y la miniatura, y agrega una línea `{"d": nombre}` a `data/index.jsonl`, que solo crece.
+- **Cambiar el link de admin:** cambia `FOTOS_ADMIN_KEY` y recarga Apache.
 - **Respaldo:** basta con la carpeta `data/`.
 - **Cambiar el link:** cambia `FOTOS_KEY` en el vhost y recarga Apache. El link anterior deja de funcionar.
 - **Actualizar:** `git -C /var/www/photo-upload-glgo pull`. Los datos no se tocan.
@@ -80,5 +85,5 @@ Cada petición de subida pesa como máximo un bloque (8 MB con el pool incluido)
 
 ## Notas
 
-- El link es la credencial: quien lo tenga puede ver, descargar y subir. Por web nadie puede borrar.
+- El link es la credencial: quien tenga el familiar puede ver, descargar y subir; solo el de administrador puede borrar.
 - Los videos HEVC de iPhone (`.mov`) se reproducen en Safari y en equipos con soporte HEVC. En otros navegadores puede que solo se puedan descargar.
