@@ -474,6 +474,23 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 #drop{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:#1e40afd9;color:#fff;pointer-events:none}
 #drop div{width:100%;height:100%;display:grid;place-items:center;border:3px dashed #fff9;border-radius:16px;font-size:22px;font-weight:600;text-align:center}
 @media (hover:hover) and (pointer:fine){#st:empty::before{content:'También puedes arrastrar fotos, videos o carpetas a esta ventana.';opacity:.75}}
+/* presentación (admin) */
+#show{position:fixed;inset:0;z-index:30;background:#000;color:#fff;overflow:hidden}
+#show img,#show video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#show img{opacity:0;transition:opacity .9s ease}
+#show img.on{opacity:1}
+#show img.kb.on{animation:kb var(--ms,5s) linear forwards}
+@keyframes kb{from{transform:scale(1)}to{transform:scale(1.08)}}
+#smsg{position:absolute;inset:0;display:grid;place-items:center;font-size:26px;opacity:.7}
+#scap{position:absolute;left:28px;bottom:26px;right:28px;font-size:20px;text-shadow:0 1px 6px #000;opacity:.9}
+#sbar{position:absolute;left:0;bottom:0;height:4px;width:0;background:#fff7}
+#sctl{position:absolute;left:50%;top:16px;transform:translateX(-50%);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;
+  max-width:calc(100% - 24px);padding:8px 14px;border-radius:12px;background:#000b;font-size:14px;transition:opacity .4s}
+#sctl button{background:#fff2;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-size:18px;cursor:pointer}
+#sctl label{display:flex;gap:4px;align-items:center;white-space:nowrap}
+#sctl select{font-size:14px}
+#show.idle{cursor:none}
+#show.idle #sctl{opacity:0;pointer-events:none}
 </style>
 </head>
 <body>
@@ -484,6 +501,7 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
   <a class="btn sec" id="zip">Descargar todo</a>
 <?php if (IS_ADMIN): ?>
   <button class="btn sec" id="sharebtn" type="button"></button>
+  <button class="btn sec" id="showbtn" type="button">▶ Presentación</button>
   <button class="btn sec" id="selbtn" type="button">Seleccionar</button>
   <button class="btn danger" id="delsel" type="button" hidden>Borrar (0)</button>
 <?php endif ?>
@@ -494,6 +512,32 @@ input[type=text]{flex:1 1 8em;min-width:0;max-width:14em;padding:8px 10px;border
 <div id="grid"></div>
 <div id="empty" hidden>Aún no hay nada. ¡Sube la primera foto!</div>
 <div id="drop" hidden><div>Suelta aquí tus fotos y videos</div></div>
+<?php if (IS_ADMIN): ?>
+<div id="show" hidden>
+  <img id="s0" alt=""><img id="s1" alt="">
+  <video id="sv" playsinline hidden></video>
+  <div id="smsg"></div>
+  <div id="scap"></div>
+  <div id="sbar"></div>
+  <div id="sctl">
+    <button id="sprev" type="button" title="Anterior (←)">⏮</button>
+    <button id="splay" type="button" title="Pausa (espacio)">⏸</button>
+    <button id="snext" type="button" title="Siguiente (→)">⏭</button>
+    <span id="scount"></span>
+    <label>Cada <select id="sms">
+      <option value="3000">3 s</option><option value="5000">5 s</option><option value="8000">8 s</option>
+      <option value="10000">10 s</option><option value="15000">15 s</option><option value="30000">30 s</option>
+    </select></label>
+    <label><input type="checkbox" id="srandom"> Aleatorio</label>
+    <label><input type="checkbox" id="svideos"> Videos</label>
+    <label><input type="checkbox" id="ssound"> Sonido</label>
+    <label><input type="checkbox" id="snames"> Nombres</label>
+    <label><input type="checkbox" id="szoom"> Zoom suave</label>
+    <button id="sfs" type="button" title="Pantalla completa (F)">⛶</button>
+    <button id="sx" type="button" title="Salir (Esc)">✕</button>
+  </div>
+</div>
+<?php endif ?>
 
 <div id="box" hidden>
   <div id="stage">
@@ -565,6 +609,7 @@ function poll() {
       if (j.n < seen) { clearAll(); again = true; return; }   // índice editado a mano: recargar todo
       for (const rec of j.r) rec.d ? removeItem(rec.d) : add(rec);
       seen = j.n; loaded = true;
+      if (SH.reset) { SH.reset = false; if (SH.on) showBuild(SH.cur); }
       refresh();
     } catch (e) {}
   })().finally(() => { pollP = null; if (again) { again = false; poll(); } });
@@ -588,12 +633,14 @@ function add(it) {
   if (it.n) { const s = document.createElement('span'); s.textContent = it.n; a.append(s); }
   tiles.set(it.f, a);
   grid.prepend(a);
+  showAdded(it);
 }
 function removeItem(f) {
   const i = items.findIndex(x => x.f === f);
   if (i < 0) return;
   items.splice(i, 1);
   tiles.get(f)?.remove(); tiles.delete(f); sel.delete(f);
+  showRemoved(f);
   if (!box.hidden) {
     if (i === cur) items.length ? openBox(Math.min(i, items.length - 1)) : closeBox();
     else if (i < cur) cur--;
@@ -601,6 +648,7 @@ function removeItem(f) {
 }
 function clearAll() {
   if (!box.hidden) closeBox();
+  SH.reset = true;                       // la presentación rearma su orden cuando vuelva la lista
   tiles.forEach(t => t.remove()); tiles.clear(); sel.clear(); items = []; seen = 0;
 }
 refresh();
@@ -844,6 +892,179 @@ if (ADMIN) {
     const it = items[cur];
     if (it && confirm('¿Borrar este archivo? No se puede deshacer.')) await del([it.f]);
   };
+}
+
+// ---------------------------------------------------------------- presentación para proyector (solo admin)
+// Pantalla completa, avance automático con fundido, videos completos, y lo recién subido entra primero.
+const SH = {on: false, order: [], pos: -1, fresh: [], cur: null, timer: 0, paused: false, reset: false, layer: 0, wake: null, idleT: 0,
+            cfg: {ms: 5000, random: false, videos: true, sound: true, names: true, zoom: false}};
+try { Object.assign(SH.cfg, JSON.parse(localStorage.getItem('show') || '{}')); } catch (e) {}
+const showOk = it => SH.cfg.videos || !it.v;
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+function showBuild(keep) {                       // orden de la presentación (cronológico o aleatorio)
+  SH.order = items.filter(showOk).map(x => x.f);
+  if (SH.cfg.random) shuffle(SH.order);
+  SH.pos = keep ? SH.order.indexOf(keep) : -1;
+  SH.fresh = [];
+}
+function showAdded(it) { if (SH.on && !SH.reset && showOk(it)) SH.fresh.push(it.f); }
+function showRemoved(f) {
+  if (!SH.on) return;
+  SH.fresh = SH.fresh.filter(x => x !== f);
+  const i = SH.order.indexOf(f);
+  if (i >= 0) { SH.order.splice(i, 1); if (i <= SH.pos) SH.pos--; }
+  if (SH.cur === f) showStep(1);
+}
+function progress(ms) {
+  const b = $('sbar');
+  b.style.transition = 'none'; b.style.width = '0';
+  if (!ms) return;
+  void b.offsetWidth;
+  b.style.transition = `width ${ms}ms linear`; b.style.width = '100%';
+}
+function schedule() {
+  clearTimeout(SH.timer);
+  progress(SH.paused ? 0 : SH.cfg.ms);
+  if (!SH.paused) SH.timer = setTimeout(() => showStep(1), SH.cfg.ms);
+}
+function stopVideo() { const v = $('sv'); v.pause(); v.onended = v.onerror = null; v.removeAttribute('src'); v.load(); v.hidden = true; }
+function showStep(step) {
+  if (!SH.on) return;
+  clearTimeout(SH.timer);
+  let f = null;
+  if (step > 0 && SH.fresh.length) {             // lo recién subido se muestra a continuación
+    f = SH.fresh.shift();
+    SH.order.splice(SH.pos + 1, 0, f);
+    SH.pos++;
+  } else if (SH.order.length) {
+    let p = SH.pos + step;
+    if (p >= SH.order.length) { p = 0; if (SH.cfg.random) shuffle(SH.order); }
+    if (p < 0) p = SH.order.length - 1;
+    SH.pos = p; f = SH.order[p];
+  }
+  if (!f) {                                      // aún no hay nada: esperar a que suban
+    SH.cur = null; stopVideo(); $('s0').classList.remove('on'); $('s1').classList.remove('on');
+    $('smsg').textContent = 'Esperando fotos…'; $('scap').textContent = ''; $('scount').textContent = '';
+    progress(0);
+    SH.timer = setTimeout(() => showStep(1), 3000);
+    return;
+  }
+  const it = items.find(x => x.f === f);
+  if (!it) { SH.order.splice(SH.pos, 1); SH.pos--; return showStep(1); }
+  $('smsg').textContent = '';
+  showRender(it);
+}
+function showRender(it) {
+  SH.cur = it.f;
+  const url = api('a=o&f=' + it.f), layers = [$('s0'), $('s1')], sv = $('sv');
+  $('scap').textContent = SH.cfg.names
+    ? [it.n, new Date(it.t * 1000).toLocaleString('es-CL', {dateStyle: 'medium', timeStyle: 'short'})].filter(Boolean).join(' · ') : '';
+  $('scount').textContent = (SH.pos + 1) + ' / ' + SH.order.length;
+  if (it.v) {
+    layers.forEach(l => l.classList.remove('on'));
+    stopVideo();
+    sv.hidden = false; sv.muted = !SH.cfg.sound; sv.src = url;
+    const skip = () => { if (SH.cur === it.f) SH.timer = setTimeout(() => showStep(1), 1000); };   // formato no soportado: saltar
+    sv.onended = () => showStep(1);
+    sv.onerror = skip;
+    progress(0);
+    if (!SH.paused) sv.play().catch(err => {     // si el navegador bloquea el sonido, reintenta en silencio
+      if (SH.cur !== it.f || err.name === 'AbortError') return;
+      sv.muted = true; sv.play().catch(skip);
+    });
+    return;
+  }
+  const nx = layers[1 - SH.layer];
+  nx.onload = () => {
+    if (SH.cur !== it.f || !SH.on) return;       // ya se avanzó mientras cargaba
+    stopVideo();
+    $('show').style.setProperty('--ms', (SH.cfg.ms + 900) + 'ms');
+    nx.classList.remove('kb'); void nx.offsetWidth; nx.classList.toggle('kb', SH.cfg.zoom);
+    nx.classList.add('on'); layers[SH.layer].classList.remove('on');
+    SH.layer = 1 - SH.layer;
+    schedule();
+    preload();
+  };
+  nx.onerror = () => { if (SH.cur === it.f) SH.timer = setTimeout(() => showStep(1), 1000); };
+  if (nx.getAttribute('src') === url && nx.complete && nx.naturalWidth) nx.onload(); else nx.src = url;
+}
+function preload() {                             // deja lista la siguiente foto para que no haya pausa
+  const f = SH.fresh[0] || SH.order[(SH.pos + 1) % SH.order.length];
+  const it = f && items.find(x => x.f === f);
+  if (it && !it.v) new Image().src = api('a=o&f=' + it.f);
+}
+function showPause(p) {
+  SH.paused = p;
+  $('splay').textContent = p ? '▶' : '⏸';
+  const it = items.find(x => x.f === SH.cur);
+  if (it && it.v) { p ? $('sv').pause() : $('sv').play().catch(() => {}); }
+  else if (p) { clearTimeout(SH.timer); progress(0); }
+  else if (SH.cur) schedule();
+}
+function showIdle() {                            // controles y cursor se ocultan tras 2,5 s sin mover el mouse
+  $('show').classList.remove('idle');
+  clearTimeout(SH.idleT);
+  SH.idleT = setTimeout(() => $('show').classList.add('idle'), 2500);
+}
+function keepAwake() { navigator.wakeLock?.request('screen').then(l => { SH.wake = l; }).catch(() => {}); }
+function toggleFs() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else $('show').requestFullscreen?.().catch(() => {});
+}
+function showStart() {
+  $('show').hidden = false;
+  $('show').requestFullscreen?.().catch(() => {});   // dentro del clic: el navegador lo exige
+  showBuild(null);
+  Object.assign(SH, {on: true, paused: false, cur: null});
+  $('splay').textContent = '⏸';
+  document.body.classList.add('lock');
+  keepAwake();
+  showIdle();
+  showStep(1);
+}
+function showStop() {
+  SH.on = false;
+  clearTimeout(SH.timer); clearTimeout(SH.idleT);
+  stopVideo();
+  ['s0', 's1'].forEach(id => { $(id).classList.remove('on'); $(id).removeAttribute('src'); });
+  $('show').hidden = true;
+  document.body.classList.remove('lock');
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  SH.wake?.release().catch(() => {}); SH.wake = null;
+}
+if (ADMIN) {
+  const saveCfg = () => { try { localStorage.setItem('show', JSON.stringify(SH.cfg)); } catch (e) {} };
+  const bind = (id, key, after) => {
+    const el = $(id);
+    el.checked = !!SH.cfg[key];
+    el.onchange = () => { SH.cfg[key] = el.checked; saveCfg(); after?.(); };
+  };
+  $('sms').value = String(SH.cfg.ms);
+  $('sms').onchange = () => { SH.cfg.ms = +$('sms').value; saveCfg(); if (!SH.paused && SH.cur && !$('sv').src) schedule(); };
+  bind('srandom', 'random', () => showBuild(SH.cur));
+  bind('svideos', 'videos', () => { showBuild(SH.cur); if (!SH.cfg.videos && SH.pos < 0) showStep(1); });
+  bind('ssound', 'sound', () => { $('sv').muted = !SH.cfg.sound; });
+  bind('snames', 'names', () => { const it = items.find(x => x.f === SH.cur); if (it) $('scap').textContent = SH.cfg.names ? [it.n, new Date(it.t * 1000).toLocaleString('es-CL', {dateStyle: 'medium', timeStyle: 'short'})].filter(Boolean).join(' · ') : ''; });
+  bind('szoom', 'zoom');
+  $('showbtn').onclick = showStart;
+  $('sx').onclick = showStop;
+  $('sprev').onclick = () => showStep(-1);
+  $('snext').onclick = () => showStep(1);
+  $('splay').onclick = () => showPause(!SH.paused);
+  $('sfs').onclick = toggleFs;
+  ['mousemove', 'touchstart', 'click'].forEach(ev => $('show').addEventListener(ev, showIdle, {passive: true}));
+  document.addEventListener('visibilitychange', () => { if (SH.on && !document.hidden) keepAwake(); });
+  document.addEventListener('keydown', e => {
+    if (!SH.on) return;
+    if (e.key === 'Escape') showStop();
+    else if (e.key === ' ') { e.preventDefault(); showPause(!SH.paused); }
+    else if (e.key === 'ArrowRight') showStep(1);
+    else if (e.key === 'ArrowLeft') showStep(-1);
+    else if (e.key === 'f' || e.key === 'F') toggleFs();
+    else return;
+    e.stopPropagation(); showIdle();
+  }, true);
 }
 </script>
 </body>

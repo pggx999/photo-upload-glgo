@@ -5,6 +5,7 @@ Galería familiar en un solo archivo PHP. Todos pueden **subir, ver y descargar 
 - Link de acceso: `https://fotos.tudominio.cl/?k=TOKEN`. Sin el token la respuesta es 404.
 - **Privado por defecto:** cada visitante queda identificado por una cookie y solo ve lo que subió él desde ese navegador. Todos pueden seguir subiendo.
 - Link de administrador (`?k=TOKEN_ADMIN`, opcional): ve todo, puede borrar (de a uno desde el visor o varios con "Seleccionar") y tiene el botón **"Compartir con todos"**, que abre todas las fotos a todos los visitantes (y "Dejar privado" para volver atrás). Los cambios llegan solos a los navegadores abiertos.
+- **Presentación para proyector** (solo admin): botón "▶ Presentación" a pantalla completa, con avance automático (3–30 s), fundido entre fotos, videos completos, orden cronológico o aleatorio, nombres y fecha opcionales y "zoom suave". Lo que se sube durante el evento entra a continuación. Teclas: espacio (pausa), ← → (anterior/siguiente), F (pantalla completa), Esc (salir). Los controles y el cursor se ocultan solos y la pantalla no se apaga mientras corre. Muestra todo, aunque no esté compartido.
 - Pensado para celulares: sin zoom automático al escribir, sin scroll horizontal, y el botón "atrás" cierra el visor en vez de salir del sitio.
 - HTML y JSON van comprimidos con gzip desde PHP (fotos, videos y ZIP ya vienen comprimidos).
 - Subida por bloques con reintentos y reanudación, así que los videos grandes pasan por proxies y WAF sin subir límites.
